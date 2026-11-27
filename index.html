@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="th"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Remote Monitor – เข้าสู่ระบบ</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<div class="center">
+  <div class="card">
+    <h2>🖥️ Remote Monitor</h2>
+    <div class="tabs">
+      <button type="button" id="tabLogin" class="on">เข้าสู่ระบบ</button>
+      <button type="button" id="tabReg">สมัครสมาชิก</button>
+    </div>
+    <form id="form">
+      <div id="nameWrap" style="display:none">
+        <label>ชื่อที่แสดง</label><input id="name" placeholder="เช่น อาจารย์พิชิต">
+      </div>
+      <label>อีเมล</label><input id="email" type="email" required autocomplete="email">
+      <label>รหัสผ่าน (อย่างน้อย 6 ตัว)</label><input id="pw" type="password" minlength="6" required autocomplete="current-password">
+      <div id="pwWrap" style="display:none">
+        <label>ยืนยันรหัสผ่าน</label><input id="pw2" type="password" minlength="6" autocomplete="new-password">
+      </div>
+      <button id="submit" style="width:100%">เข้าสู่ระบบ</button>
+    </form>
+    <div id="msg"></div>
+    <hr style="border-color:#334155;margin:16px 0">
+    <p style="font-size:14px">ต้องการแชร์หน้าจอเครื่องนี้? <a href="share.html">ไปหน้าแชร์หน้าจอ (ไม่ต้องล็อกอิน)</a></p>
+  </div>
+</div>
+
+<script src="config.js"></script>
+<script type="module">
+import { supabase, esc } from "./common.js";
+let mode = "login";
+const $ = (id) => document.getElementById(id);
+
+// อนุญาตเฉพาะลิงก์ภายในเว็บ (กัน open redirect)
+let next = new URLSearchParams(location.search).get("next") || "dashboard.html";
+if (/^(https?:)?\/\//i.test(next) || next.startsWith("//")) next = "dashboard.html";
+
+supabase.auth.getSession().then(({ data }) => { if (data.session) location.href = next; });
+
+function setMode(m) {
+  mode = m;
+  $("tabLogin").classList.toggle("on", m === "login");
+  $("tabReg").classList.toggle("on", m === "reg");
+  $("nameWrap").style.display = $("pwWrap").style.display = m === "reg" ? "block" : "none";
+  $("submit").textContent = m === "reg" ? "สมัครสมาชิก" : "เข้าสู่ระบบ";
+  $("msg").innerHTML = "";
+}
+$("tabLogin").onclick = () => setMode("login");
+$("tabReg").onclick = () => setMode("reg");
+
+const show = (t, ok) => ($("msg").innerHTML = `<div class="msg ${ok ? "ok" : "err"}">${esc(t)}</div>`);
+
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  const email = $("email").value.trim(), pw = $("pw").value;
+  $("submit").disabled = true;
+  try {
+    if (mode === "reg") {
+      if (pw !== $("pw2").value) throw new Error("รหัสผ่านไม่ตรงกัน");
+      const { data, error } = await supabase.auth.signUp({
+        email, password: pw,
+        options: { data: { display_name: $("name").value.trim() } }
+      });
+      if (error) throw error;
+      if (data.session) location.href = next;
+      else show("สมัครสำเร็จ กรุณายืนยันอีเมลแล้วเข้าสู่ระบบ", true);
+    } else {
+      const { error } = await supabase.auth.signInWithPassword({ email, password: pw });
+      if (error) throw error;
+      location.href = next;
+    }
+  } catch (err) {
+    show(err.message === "Invalid login credentials" ? "อีเมลหรือรหัสผ่านไม่ถูกต้อง" : err.message, false);
+  }
+  $("submit").disabled = false;
+};
+</script>
+</body></html>

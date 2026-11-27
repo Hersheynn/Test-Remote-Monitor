@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="th"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dashboard ผู้ดู</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head><body>
+<header>
+  <h1>👁️ Dashboard ผู้ดูแล</h1>
+  <div class="row"><span id="who"></span><button class="sec" id="logout">ออกจากระบบ</button></div>
+</header>
+<main>
+  <div class="card">
+    <div class="row">
+      <input id="codeIn" inputmode="numeric" placeholder="กรอกรหัส 9 หลัก เช่น 123 456 789">
+      <button id="go">เชื่อมต่อ</button>
+      <button class="sec" id="scan">📷 สแกน QR</button>
+    </div>
+    <div id="reader"></div>
+    <div id="msg"></div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <div class="card" style="margin-top:20px">
+    <h3>ประวัติการเชื่อมต่อล่าสุด</h3>
+    <table>
+      <thead><tr><th>เครื่อง</th><th>รหัส</th><th>เริ่ม</th><th>สิ้นสุด</th></tr></thead>
+      <tbody id="logs"></tbody>
+    </table>
+  </div>
+</main>
+
+<script src="config.js"></script>
+<script type="module">
+import { supabase, rtcConfig, requireAuth, logout, cleanCode, fmtCode, esc } from "./common.js";
+
+const $ = (id) => document.getElementById(id);
+const user = await requireAuth();
+if (!user) throw new Error("no auth");
+
+const myName = user.user_metadata?.display_name || user.email.split("@")[0];
+$("who").textContent = "👤 " + myName;
+$("logout").onclick = logout;
+
+const sessions = new Map(); // code -> session
+const MAX = 10;
+
+function show(t, ok = false) {
+  $("msg").innerHTML = `<div class="msg ${ok ? "ok" : "err"}">${esc(t)}</div>`;
+}
+
+/* ---------- ประวัติการเชื่อมต่อ ---------- */
+async function loadLogs() {
+  const { data } = await supabase.from("connection_logs")
+    .select("*").order("started_at", { ascending: false }).limit(10);
+  const f = (d) => (d ? new Date(d).toLocaleString("th-TH") : "-");
+  $("logs").innerHTML = (data || []).map((l) =>
+    `<tr><td>${esc(l.host_name || "-")}</td><td>${fmtCode(l.code)}</td><td>${f(l.started_at)}</td><td>${f(l.ended_at)}</td></tr>`
+  ).join("") || `<tr><td colspan="4">ยังไม่มีประวัติ</td></tr>`;
+}
+
+/* ---------- เชื่อมต่อเครื่องผู้แชร์ ---------- */
+async function connect(raw) {
+  const code = cleanCode(raw);
+  if (code.length !== 9) return show("รหัสต้องมี 9 หลัก");
+  if (sessions.has(code)) return show("กำลังเชื่อมต่อรหัสนี้อยู่แล้ว");
+  if (sessions.size >= MAX) return show(`ดูพร้อมกันได้สูงสุด ${MAX} เครื่อง`);
+  $("msg").innerHTML = "";
+
+  const viewerId = crypto.randomUUID();
+  const tile = document.createElement("div");
+  tile.className = "tile";
+  tile.innerHTML = `
+    <video autoplay playsinline muted></video>
+    <div class="bar">
+      <span><span class="dot"></span><b class="nm">รอการอนุญาต… ${fmtCode(code)}</b></span>
+      <span class="row">
+        <button class="sec b-msg">💬</button>
+        <button class="sec b-full">⛶</button>
+        <button class="red b-close">✕</button>
+      </span>
+    </div>`;
+  $("grid").appendChild(tile);
+  const video = tile.querySelector("video");
+  const nm = tile.querySelector(".nm");
+  const dot = tile.querySelector(".dot");
+
+  const s = {
+    code, viewerId, pc: null, dc: null, channel: null, logId: null,
+    pending: [], hostName: "", closed: false, timer: null
+  };
+  sessions.set(code, s);
+
+  const send = (event, payload) => s.channel.send({ type: "broadcast", event, payload });
+
+  async function close(reason) {
+    if (s.closed) return;
+    s.closed = true;
+    clearTimeout(s.timer);
+    try { send("bye", { from: viewerId }); } catch {}
+    try { s.pc?.close(); } catch {}
+    try { await supabase.removeChannel(s.channel); } catch {}
+    sessions.delete(code);
+    tile.remove();
+    if (s.logId) {
+      await supabase.from("connection_logs")
+        .update({ ended_at: new Date().toISOString() }).eq("id", s.logId);
+    }
+    if (reason) show(reason);
+    loadLogs();
+  }
+
+  s.channel = supabase.channel("room-" + code, { config: { broadcast: { self: false } } });
+
+  s.channel.on("broadcast", { event: "offer" }, async ({ payload }) => {
+    if (payload.to !== viewerId || s.pc) return;
+    clearTimeout(s.timer);
+    const pc = (s.pc = new RTCPeerConnection(rtcConfig));
+
+    pc.ontrack = (e) => {
+      video.srcObject = e.streams[0];
+      video.play().catch(() => {});
+    };
+
+    pc.ondatachannel = (e) => {
+      s.dc = e.channel;
+      s.dc.onmessage = async (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.type === "hello") {
+          s.hostName = m.name;
+          nm.textContent = m.name;
+          dot.classList.add("on");
+          const { data } = await supabase.from("connection_logs")
+            .insert({ code, host_name: m.name }).select().single();
+          if (data) s.logId = data.id;
+          loadLogs();
+        }
+      };
+    };
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) send("ice", { from: viewerId, candidate: e.candidate });
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (["failed", "closed"].includes(pc.connectionState)) close("การเชื่อมต่อถูกตัด");
+      if (pc.connectionState === "disconnected") dot.classList.remove("on");
+      if (pc.connectionState === "connected") dot.classList.add("on");
+    };
+
+    await pc.setRemoteDescription(payload.sdp);
+    for (const c of s.pending) { try { await pc.addIceCandidate(c); } catch {} }
+    s.pending = [];
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    send("answer", { from: viewerId, sdp: pc.localDescription });
+  });
+
+  s.channel.on("broadcast", { event: "ice" }, async ({ payload }) => {
+    if (payload.to !== viewerId || !payload.candidate) return;
+    if (s.pc && s.pc.remoteDescription) {
+      try { await s.pc.addIceCandidate(payload.candidate); } catch {}
+    } else {
+      s.pending.push(payload.candidate);
+    }
+  });
+
+  s.channel.on("broadcast", { event: "denied" }, ({ payload }) => {
+    if (payload.to === viewerId) close("ผู้แชร์ปฏิเสธการเชื่อมต่อ");
+  });
+
+  s.channel.on("broadcast", { event: "bye" }, ({ payload }) => {
+    if (payload.from === "host") close("ผู้แชร์หยุดแชร์แล้ว");
+  });
+
+  tile.querySelector(".b-close").onclick = () => close();
+  tile.querySelector(".b-full").onclick = () => video.requestFullscreen?.();
+  tile.querySelector(".b-msg").onclick = () => {
+    const t = prompt("พิมพ์ข้อความที่จะแสดงบนหน้าจอเครื่องนั้น:");
+    if (t && s.dc?.readyState === "open") {
+      s.dc.send(JSON.stringify({ type: "msg", text: t }));
+    }
+  };
+
+  s.channel.subscribe((status) => {
+    if (status === "SUBSCRIBED") {
+      send("viewer-join", { viewerId, name: myName });
+      s.timer = setTimeout(
+        () => close("ไม่พบเครื่องปลายทาง หรือไม่มีการตอบรับ (ตรวจสอบรหัส)"),
+        40000
+      );
+    }
+  });
+}
+
+/* ---------- ปุ่ม / QR ---------- */
+$("go").onclick = () => {
+  connect($("codeIn").value);
+  $("codeIn").value = "";
+};
+$("codeIn").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("go").click();
+});
+
+let scanner = null;
+$("scan").onclick = async () => {
+  if (scanner) {
+    await scanner.stop().catch(() => {});
+    scanner = null;
+    $("reader").innerHTML = "";
+    return;
+  }
+  scanner = new Html5Qrcode("reader");
+  try {
+    await scanner.start(
+      { facingMode: "environment" },
+      { fps: 10, qrbox: 250 },
+      async (text) => {
+        let code = text;
+        try { code = new URL(text).searchParams.get("code") || text; } catch {}
+        await scanner.stop().catch(() => {});
+        scanner = null;
+        $("reader").innerHTML = "";
+        connect(code);
+      }
+    );
+  } catch {
+    show("เปิดกล้องไม่ได้ (ต้องใช้ HTTPS และอนุญาตกล้อง)");
+    scanner = null;
+  }
+};
+
+/* ---------- เริ่มต้น ---------- */
+const urlCode = new URLSearchParams(location.search).get("code");
+if (urlCode) connect(urlCode);
+loadLogs();
+
+window.addEventListener("beforeunload", () => {
+  sessions.forEach((s) => {
+    try {
+      s.channel.send({ type: "broadcast", event: "bye", payload: { from: s.viewerId } });
+    } catch {}
+  });
+});
+</script>
+</body></html>

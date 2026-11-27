@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="th"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>แชร์หน้าจอ</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header><h1>📤 แชร์หน้าจอเครื่องนี้</h1><a href="index.html">← กลับ</a></header>
+<main>
+  <div class="card" id="setup">
+    <label>ชื่อเครื่อง</label>
+    <input id="hostName" placeholder="เช่น PC-Lab-01">
+    <button id="start">เริ่มแชร์หน้าจอ</button>
+    <p style="font-size:13px;color:#94a3b8">เลือก <b>"Entire Screen / ทั้งหน้าจอ"</b> เพื่อให้ผู้ดูเห็นหน้าจอจริงทั้งหมด (ใช้ได้บน Chrome / Edge / Firefox บนคอมพิวเตอร์ ต้องเปิดผ่าน HTTPS หรือ localhost)</p>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card" id="active" style="display:none">
+    <div>รหัสเชื่อมต่อของคุณ</div>
+    <div class="code" id="codeText"></div>
+    <canvas id="qr"></canvas>
+    <p>ให้ผู้ดูสแกน QR นี้ หรือกรอกรหัสที่หน้า Dashboard</p>
+    <p>ผู้ดูที่เชื่อมต่ออยู่: <b id="count">0</b> คน</p>
+    <ul id="viewers"></ul>
+    <video id="preview" muted autoplay playsinline style="width:300px;border-radius:8px"></video><br><br>
+    <button class="red" id="stop">หยุดแชร์</button>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script src="config.js"></script>
+<script type="module">
+import { supabase, rtcConfig, genCode, fmtCode, esc } from "./common.js";
+import QRCode from "https://esm.sh/qrcode@1.5.3";
+
+const $ = (id) => document.getElementById(id);
+$("hostName").value = localStorage.getItem("hostName") || "";
+const peers = new Map(); // viewerId -> {pc, dc, name}
+let stream, channel, code;
+
+const show = (t) => ($("msg").innerHTML = `<div class="msg err">${esc(t)}</div>`);
+function toast(t) {
+  const el = $("toast"); el.textContent = "💬 " + t; el.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => (el.style.display = "none"), 6000);
+}
+function refresh() {
+  $("count").textContent = peers.size;
+  $("viewers").innerHTML = [...peers.values()].map((p) => `<li>${esc(p.name)}</li>`).join("");
+}
+const send = (event, payload) => channel?.send({ type: "broadcast", event, payload });
+
+$("start").onclick = async () => {
+  if (!navigator.mediaDevices?.getDisplayMedia)
+    return show("เบราว์เซอร์นี้ไม่รองรับการแชร์หน้าจอ (ใช้ Chrome/Edge บนคอมพิวเตอร์ และต้องเป็น HTTPS)");
+  const name = $("hostName").value.trim() || "Unnamed-PC";
+  localStorage.setItem("hostName", name);
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 20, max: 30 }, width: { max: 1920 } }, audio: false
+    });
+  } catch { return show("ยกเลิกการแชร์หน้าจอ"); }
+
+  code = genCode();
+  $("preview").srcObject = stream;
+  $("setup").style.display = "none"; $("active").style.display = "block";
+  $("codeText").textContent = fmtCode(code);
+  const base = location.href.replace(/share\.html.*$/, "");
+  QRCode.toCanvas($("qr"), `${base}dashboard.html?code=${code}`, { width: 220 });
+
+  channel = supabase.channel("room-" + code, { config: { broadcast: { self: false } } });
+  channel.on("broadcast", { event: "viewer-join" }, ({ payload }) => onJoin(payload, name));
+  channel.on("broadcast", { event: "answer" }, async ({ payload }) => {
+    const p = peers.get(payload.from);
+    if (p) try { await p.pc.setRemoteDescription(payload.sdp); } catch {}
+  });
+  channel.on("broadcast", { event: "ice" }, async ({ payload }) => {
+    const p = peers.get(payload.from);
+    if (p && payload.candidate) try { await p.pc.addIceCandidate(payload.candidate); } catch {}
+  });
+  channel.on("broadcast", { event: "bye" }, ({ payload }) => closePeer(payload.from));
+  channel.subscribe();
+
+  stream.getVideoTracks()[0].onended = stopAll;
+};
+
+async function onJoin({ viewerId, name: vname }, hostName) {
+  if (peers.has(viewerId)) return;
+  if (!confirm(`"${vname}" ต้องการดูหน้าจอของคุณ อนุญาตหรือไม่?`)) {
+    send("denied", { to: viewerId }); return;
+  }
+  const pc = new RTCPeerConnection(rtcConfig);
+  const dc = pc.createDataChannel("ctrl");
+  peers.set(viewerId, { pc, dc, name: vname });
+  dc.onopen = () => dc.send(JSON.stringify({ type: "hello", name: hostName }));
+  dc.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "msg") toast(`${vname}: ${m.text}`);
+  };
+  stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+  pc.onicecandidate = (e) => e.candidate && send("ice", { to: viewerId, from: "host", candidate: e.candidate });
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed", "disconnected"].includes(pc.connectionState)) closePeer(viewerId);
+  };
+  refresh();
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  send("offer", { to: viewerId, sdp: pc.localDescription });
+}
+
+function closePeer(id) {
+  const p = peers.get(id); if (!p) return;
+  try { p.pc.close(); } catch {}
+  peers.delete(id); refresh();
+}
+function stopAll() {
+  send("bye", { from: "host" });
+  peers.forEach((_, id) => closePeer(id));
+  stream?.getTracks().forEach((t) => t.stop());
+  channel && supabase.removeChannel(channel);
+  channel = null;
+  $("active").style.display = "none"; $("setup").style.display = "block";
+}
+$("stop").onclick = stopAll;
+window.addEventListener("beforeunload", () => send("bye", { from: "host" }));
+</script>
+</body></html>
