@@ -3,24 +3,30 @@
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>แชร์หน้าจอ</title>
 <link rel="stylesheet" href="style.css">
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 </head><body>
 <header><h1>📤 แชร์หน้าจอเครื่องนี้</h1><a href="index.html">← กลับ</a></header>
 <main>
   <div class="card" id="setup">
+    <label>รหัสเชิญจาก Viewer</label>
+    <div class="row"><input id="codeIn" inputmode="numeric" maxlength="11" placeholder="กรอกรหัส 9 หลัก"><button type="button" class="sec" id="scan">📷 สแกน QR</button></div>
+    <div id="reader"></div>
     <label>ชื่อเครื่อง</label>
     <input id="hostName" placeholder="เช่น PC-Lab-01">
+    <label class="row" style="margin:8px 0"><input id="agentEnabled" type="checkbox" style="width:auto;margin:0">เปิดใช้เมาส์/คีย์บอร์ดกับ Windows Host Agent</label>
+    <input id="agentToken" type="password" autocomplete="off" placeholder="รหัสจับคู่จาก Host Agent (ถ้าเปิดควบคุม)">
     <button id="start">เริ่มแชร์หน้าจอ</button>
     <p style="font-size:13px;color:#94a3b8">เลือก <b>"Entire Screen / ทั้งหน้าจอ"</b> เพื่อให้ผู้ดูเห็นหน้าจอจริงทั้งหมด (ใช้ได้บน Chrome / Edge / Firefox บนคอมพิวเตอร์ ต้องเปิดผ่าน HTTPS หรือ localhost)</p>
     <div id="msg"></div>
   </div>
 
   <div class="card" id="active" style="display:none">
-    <div>รหัสเชื่อมต่อของคุณ</div>
+    <div>กำลังแชร์ด้วยรหัสเชิญ</div>
     <div class="code" id="codeText"></div>
-    <canvas id="qr"></canvas>
-    <p>ให้ผู้ดูสแกน QR นี้ หรือกรอกรหัสที่หน้า Dashboard</p>
+    <p>ผู้ดูที่เชิญจะรับภาพหน้าจอจากเครื่องนี้</p>
     <p>ผู้ดูที่เชื่อมต่ออยู่: <b id="count">0</b> คน</p>
     <ul id="viewers"></ul>
+    <p id="agentStatus" aria-live="polite">การควบคุมระยะไกลปิดอยู่</p>
     <video id="preview" muted autoplay playsinline style="width:300px;border-radius:8px"></video><br><br>
     <button class="red" id="stop">หยุดแชร์</button>
   </div>
@@ -29,13 +35,27 @@
 
 <script src="config.js"></script>
 <script type="module">
-import { supabase, rtcConfig, genCode, fmtCode, esc } from "./common.js";
-import QRCode from "https://esm.sh/qrcode@1.5.3";
+import { supabase, rtcConfig, cleanCode, fmtCode, esc } from "./common.js";
 
 const $ = (id) => document.getElementById(id);
 $("hostName").value = localStorage.getItem("hostName") || "";
 const peers = new Map(); // viewerId -> {pc, dc, name}
-let stream, channel, code;
+let stream, channel, code, shareId, readyInterval, agentSocket;
+const inviteCode = new URLSearchParams(location.search).get("code");
+if (inviteCode) $("codeIn").value = fmtCode(inviteCode);
+let scanner = null;
+$("scan").onclick = async () => {
+  if (scanner) { await scanner.stop().catch(() => {}); scanner = null; $("reader").innerHTML = ""; return; }
+  scanner = new Html5Qrcode("reader");
+  try {
+    await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 250 }, async (text) => {
+      let value = text;
+      try { value = new URL(text).searchParams.get("code") || text; } catch {}
+      $("codeIn").value = fmtCode(cleanCode(value));
+      await scanner.stop().catch(() => {}); scanner = null; $("reader").innerHTML = "";
+    });
+  } catch { show("เปิดกล้องไม่ได้ (ต้องใช้ HTTPS และอนุญาตกล้อง)"); scanner = null; }
+};
 
 const show = (t) => ($("msg").innerHTML = `<div class="msg err">${esc(t)}</div>`);
 function toast(t) {
@@ -49,6 +69,8 @@ function refresh() {
 const send = (event, payload) => channel?.send({ type: "broadcast", event, payload });
 
 $("start").onclick = async () => {
+  code = cleanCode($("codeIn").value);
+  if (code.length !== 9) return show("กรุณากรอกรหัสเชิญ 9 หลักจาก Viewer");
   if (!navigator.mediaDevices?.getDisplayMedia)
     return show("เบราว์เซอร์นี้ไม่รองรับการแชร์หน้าจอ (ใช้ Chrome/Edge บนคอมพิวเตอร์ และต้องเป็น HTTPS)");
   const name = $("hostName").value.trim() || "Unnamed-PC";
@@ -59,25 +81,44 @@ $("start").onclick = async () => {
     });
   } catch { return show("ยกเลิกการแชร์หน้าจอ"); }
 
-  code = genCode();
   $("preview").srcObject = stream;
   $("setup").style.display = "none"; $("active").style.display = "block";
   $("codeText").textContent = fmtCode(code);
-  const base = location.href.replace(/share\.html.*$/, "");
-  QRCode.toCanvas($("qr"), `${base}dashboard.html?code=${code}`, { width: 220 });
+  if ($("agentEnabled").checked) connectAgent();
 
   channel = supabase.channel("room-" + code, { config: { broadcast: { self: false } } });
-  channel.on("broadcast", { event: "viewer-join" }, ({ payload }) => onJoin(payload, name));
+  shareId = crypto.randomUUID();
+  channel.on("broadcast", { event: "viewer-join" }, ({ payload }) => {
+    if (payload.shareId !== shareId) return;
+    clearInterval(readyInterval);
+    onJoin(payload, name);
+  });
   channel.on("broadcast", { event: "answer" }, async ({ payload }) => {
+    if (payload.shareId !== shareId) return;
     const p = peers.get(payload.from);
     if (p) try { await p.pc.setRemoteDescription(payload.sdp); } catch {}
   });
   channel.on("broadcast", { event: "ice" }, async ({ payload }) => {
+    if (payload.shareId !== shareId) return;
     const p = peers.get(payload.from);
     if (p && payload.candidate) try { await p.pc.addIceCandidate(payload.candidate); } catch {}
   });
-  channel.on("broadcast", { event: "bye" }, ({ payload }) => closePeer(payload.from));
-  channel.subscribe();
+  channel.on("broadcast", { event: "bye" }, ({ payload }) => {
+    if (payload.shareId === shareId && payload.from !== "host") closePeer(payload.from);
+  });
+  channel.on("broadcast", { event: "denied" }, ({ payload }) => {
+    if (payload.shareId === shareId && payload.to === shareId) {
+      clearInterval(readyInterval);
+      toast("Viewer เชื่อมต่อครบจำนวนที่รองรับแล้ว");
+    }
+  });
+  channel.subscribe((status) => {
+    if (status === "SUBSCRIBED") {
+      send("share-ready", { name, shareId });
+      clearInterval(readyInterval);
+      readyInterval = setInterval(() => send("share-ready", { name, shareId }), 2000);
+    }
+  });
 
   stream.getVideoTracks()[0].onended = stopAll;
 };
@@ -85,7 +126,7 @@ $("start").onclick = async () => {
 async function onJoin({ viewerId, name: vname }, hostName) {
   if (peers.has(viewerId)) return;
   if (!confirm(`"${vname}" ต้องการดูหน้าจอของคุณ อนุญาตหรือไม่?`)) {
-    send("denied", { to: viewerId }); return;
+    send("denied", { to: viewerId, shareId }); return;
   }
   const pc = new RTCPeerConnection(rtcConfig);
   const dc = pc.createDataChannel("ctrl");
@@ -94,16 +135,20 @@ async function onJoin({ viewerId, name: vname }, hostName) {
   dc.onmessage = (e) => {
     const m = JSON.parse(e.data);
     if (m.type === "msg") toast(`${vname}: ${m.text}`);
+      if (m.type === "control") {
+        if (agentSocket?.readyState === WebSocket.OPEN) agentSocket.send(JSON.stringify(m));
+        else toast("ยังไม่ได้เชื่อมต่อ Windows Host Agent");
+      }
   };
   stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-  pc.onicecandidate = (e) => e.candidate && send("ice", { to: viewerId, from: "host", candidate: e.candidate });
+  pc.onicecandidate = (e) => e.candidate && send("ice", { to: viewerId, from: "host", shareId, candidate: e.candidate });
   pc.onconnectionstatechange = () => {
     if (["failed", "closed", "disconnected"].includes(pc.connectionState)) closePeer(viewerId);
   };
   refresh();
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  send("offer", { to: viewerId, sdp: pc.localDescription });
+  send("offer", { from: shareId, to: viewerId, shareId, sdp: pc.localDescription });
 }
 
 function closePeer(id) {
@@ -111,15 +156,35 @@ function closePeer(id) {
   try { p.pc.close(); } catch {}
   peers.delete(id); refresh();
 }
+function connectAgent() {
+  const token = $("agentToken").value.trim();
+  if (token.length < 16) {
+    $("agentStatus").textContent = "รหัสจับคู่ต้องมีอย่างน้อย 16 ตัวอักษร";
+    return;
+  }
+  try {
+    agentSocket = new WebSocket("ws://127.0.0.1:43821");
+    agentSocket.onopen = () => agentSocket.send(JSON.stringify({ type: "auth", token }));
+    agentSocket.onmessage = (event) => {
+      let message; try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "authorized") $("agentStatus").textContent = "🟢 เชื่อมต่อ Agent แล้ว · ผู้ใช้ที่หน้าเครื่องอนุญาตแล้ว";
+      if (message.type === "rejected") $("agentStatus").textContent = "Agent ปฏิเสธหรือรหัสจับคู่ไม่ถูกต้อง";
+    };
+    agentSocket.onerror = () => { $("agentStatus").textContent = "เชื่อมต่อ Agent ไม่ได้ ตรวจสอบว่าเปิด Windows Host Agent แล้ว"; };
+    agentSocket.onclose = () => { $("agentStatus").textContent = "Agent ตัดการเชื่อมต่อแล้ว"; };
+  } catch { $("agentStatus").textContent = "เปิดการเชื่อมต่อ Agent ไม่สำเร็จ"; }
+}
 function stopAll() {
-  send("bye", { from: "host" });
+  clearInterval(readyInterval);
+  send("bye", { from: "host", shareId });
   peers.forEach((_, id) => closePeer(id));
   stream?.getTracks().forEach((t) => t.stop());
   channel && supabase.removeChannel(channel);
+  agentSocket?.close(); agentSocket = null;
   channel = null;
   $("active").style.display = "none"; $("setup").style.display = "block";
 }
 $("stop").onclick = stopAll;
-window.addEventListener("beforeunload", () => send("bye", { from: "host" }));
+window.addEventListener("beforeunload", () => send("bye", { from: "host", shareId }));
 </script>
 </body></html>

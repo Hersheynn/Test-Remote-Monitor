@@ -3,21 +3,20 @@
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dashboard ผู้ดู</title>
 <link rel="stylesheet" href="style.css">
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 </head><body>
 <header>
   <h1>👁️ Dashboard ผู้ดูแล</h1>
   <div class="row"><span id="who"></span><button class="sec" id="logout">ออกจากระบบ</button></div>
 </header>
 <main>
+  <div class="card" id="roleChoice">
+    <h2>เลือกบทบาท</h2><p>Viewer สร้างรหัสหรือ QR เพื่อเชิญเครื่องที่ต้องการดู ส่วน Share เปิดเครื่องเพื่อแชร์หน้าจอ</p>
+    <div class="row"><button id="chooseViewer">ฉันเป็น Viewer</button><button class="sec" id="chooseShare">ฉันเป็น Share</button></div>
+  </div>
+  <section id="viewerArea" style="display:none">
   <div class="card">
-    <div class="row">
-      <input id="codeIn" inputmode="numeric" placeholder="กรอกรหัส 9 หลัก เช่น 123 456 789">
-      <button id="go">เชื่อมต่อ</button>
-      <button class="sec" id="scan">📷 สแกน QR</button>
-    </div>
-    <div id="reader"></div>
-    <div id="msg"></div>
+    <div class="row"><button id="createInvite">＋ สร้างรหัสเชิญและ QR</button><button class="sec" id="backRoles">เปลี่ยนบทบาท</button></div>
+    <div id="inviteList"></div><div id="msg"></div>
   </div>
 
   <div class="grid" id="grid"></div>
@@ -29,11 +28,13 @@
       <tbody id="logs"></tbody>
     </table>
   </div>
+</section>
 </main>
 
 <script src="config.js"></script>
 <script type="module">
-import { supabase, rtcConfig, requireAuth, logout, cleanCode, fmtCode, esc } from "./common.js";
+import { supabase, rtcConfig, requireAuth, logout, genCode, cleanCode, fmtCode, esc } from "./common.js";
+import QRCode from "https://esm.sh/qrcode@1.5.3";
 
 const $ = (id) => document.getElementById(id);
 const user = await requireAuth();
@@ -45,6 +46,23 @@ $("logout").onclick = logout;
 
 const sessions = new Map(); // code -> session
 const MAX = 10;
+$("chooseViewer").onclick = () => { $("roleChoice").style.display = "none"; $("viewerArea").style.display = "block"; };
+$("chooseShare").onclick = () => { location.href = "share.html"; };
+$("backRoles").onclick = () => { $("viewerArea").style.display = "none"; $("roleChoice").style.display = "block"; };
+$("createInvite").onclick = async () => {
+  if (sessions.size >= MAX) return show(`ดูพร้อมกันได้สูงสุด ${MAX} เครื่อง`);
+  const code = genCode();
+  const invitation = document.createElement("div");
+  invitation.className = "card";
+  invitation.style.marginTop = "16px";
+  invitation.innerHTML = `<div>รหัสเชิญสำหรับ Share</div><div class="code"></div><canvas></canvas><p>ใช้รหัสนี้กับ Share ได้หลายเครื่อง แต่ละเครื่องจะแสดงเป็นจอแยก</p>`;
+  invitation.querySelector(".code").textContent = fmtCode(code);
+  $("inviteList").appendChild(invitation);
+  const shareUrl = new URL("share.html", location.href);
+  shareUrl.searchParams.set("code", code);
+  await QRCode.toCanvas(invitation.querySelector("canvas"), shareUrl.href, { width: 220 });
+  connect(code);
+};
 
 function show(t, ok = false) {
   $("msg").innerHTML = `<div class="msg ${ok ? "ok" : "err"}">${esc(t)}</div>`;
@@ -64,183 +82,182 @@ async function loadLogs() {
 async function connect(raw) {
   const code = cleanCode(raw);
   if (code.length !== 9) return show("รหัสต้องมี 9 หลัก");
-  if (sessions.has(code)) return show("กำลังเชื่อมต่อรหัสนี้อยู่แล้ว");
-  if (sessions.size >= MAX) return show(`ดูพร้อมกันได้สูงสุด ${MAX} เครื่อง`);
+  if (sessions.has(code)) return show("รหัสนี้เปิดรอการเชื่อมต่ออยู่แล้ว Share หลายเครื่องใช้รหัสเดียวกันได้");
+  if (sessions.size >= MAX) return show(`สร้างห้องเชิญได้สูงสุด ${MAX} ห้อง`);
   $("msg").innerHTML = "";
 
-  const viewerId = crypto.randomUUID();
-  const tile = document.createElement("div");
-  tile.className = "tile";
-  tile.innerHTML = `
-    <video autoplay playsinline muted></video>
-    <div class="bar">
-      <span><span class="dot"></span><b class="nm">รอการอนุญาต… ${fmtCode(code)}</b></span>
-      <span class="row">
-        <button class="sec b-msg">💬</button>
-        <button class="sec b-full">⛶</button>
-        <button class="red b-close">✕</button>
-      </span>
-    </div>`;
-  $("grid").appendChild(tile);
-  const video = tile.querySelector("video");
-  const nm = tile.querySelector(".nm");
-  const dot = tile.querySelector(".dot");
-
-  const s = {
-    code, viewerId, pc: null, dc: null, channel: null, logId: null,
-    pending: [], hostName: "", closed: false, timer: null
-  };
+  const s = { code, viewerId: crypto.randomUUID(), channel: null, peers: new Map(), pending: new Map(), closed: false, timer: null };
   sessions.set(code, s);
+  const send = (event, payload) => s.channel?.send({ type: "broadcast", event, payload });
 
-  const send = (event, payload) => s.channel.send({ type: "broadcast", event, payload });
-
-  async function close(reason) {
-    if (s.closed) return;
-    s.closed = true;
-    clearTimeout(s.timer);
-    try { send("bye", { from: viewerId }); } catch {}
-    try { s.pc?.close(); } catch {}
-    try { await supabase.removeChannel(s.channel); } catch {}
-    sessions.delete(code);
-    tile.remove();
-    if (s.logId) {
-      await supabase.from("connection_logs")
-        .update({ ended_at: new Date().toISOString() }).eq("id", s.logId);
-    }
+  function removePeer(shareId, reason) {
+    const p = s.peers.get(shareId);
+    if (!p || p.closed) return;
+    p.closed = true;
+    try { p.pc.close(); } catch {}
+    p.tile.remove();
+    s.peers.delete(shareId);
+    if (p.logId) supabase.from("connection_logs").update({ ended_at: new Date().toISOString() }).eq("id", p.logId);
     if (reason) show(reason);
     loadLogs();
   }
 
-  s.channel = supabase.channel("room-" + code, { config: { broadcast: { self: false } } });
-
-  s.channel.on("broadcast", { event: "offer" }, async ({ payload }) => {
-    if (payload.to !== viewerId || s.pc) return;
+  async function handleOffer(payload) {
+    const { shareId } = payload;
+    if (payload.to !== s.viewerId || !shareId || s.peers.has(shareId)) return;
+    if ([...sessions.values()].reduce((n, room) => n + room.peers.size, 0) >= MAX) {
+      send("denied", { to: shareId, shareId });
+      return;
+    }
     clearTimeout(s.timer);
-    const pc = (s.pc = new RTCPeerConnection(rtcConfig));
-
-    pc.ontrack = (e) => {
-      video.srcObject = e.streams[0];
-      video.play().catch(() => {});
-    };
-
-    pc.ondatachannel = (e) => {
-      s.dc = e.channel;
-      s.dc.onmessage = async (ev) => {
-        const m = JSON.parse(ev.data);
+    const tile = document.createElement("div");
+    tile.className = "tile";
+    tile.dataset.code = code;
+    tile.innerHTML = `<video autoplay playsinline muted tabindex="0"></video><div class="bar"><span><span class="dot"></span><b class="nm">กำลังเชื่อมต่อ… ${fmtCode(code)}</b></span><span class="row"><button class="sec b-msg">💬</button><button class="sec b-full">⛶</button><button class="red b-close">✕</button></span></div><div class="controlbar"><button class="sec b-control">เปิดควบคุม</button><button class="sec b-freeze">พักภาพ</button><button class="sec b-keyboard">แป้นพิมพ์</button><button class="red b-shutdown">ปิดเครื่อง</button><button class="red b-restart">เริ่มใหม่</button></div>`;
+    $("grid").appendChild(tile);
+    const video = tile.querySelector("video"), nm = tile.querySelector(".nm"), dot = tile.querySelector(".dot");
+    const p = { shareId, pc: new RTCPeerConnection(rtcConfig), dc: null, tile, pending: s.pending.get(shareId) || [], logId: null, closed: false, control: false, frozen: false, lastMove: 0 };
+    s.pending.delete(shareId);
+    s.peers.set(shareId, p);
+    p.pc.ontrack = (e) => { video.srcObject = e.streams[0]; video.play().catch(() => {}); };
+    p.pc.ondatachannel = (e) => {
+      p.dc = e.channel;
+      p.dc.onmessage = async (ev) => {
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.type === "hello") {
-          s.hostName = m.name;
           nm.textContent = m.name;
           dot.classList.add("on");
-          const { data } = await supabase.from("connection_logs")
-            .insert({ code, host_name: m.name }).select().single();
-          if (data) s.logId = data.id;
+          const { data } = await supabase.from("connection_logs").insert({ code, host_name: m.name }).select().single();
+          if (data) p.logId = data.id;
           loadLogs();
         }
       };
     };
-
-    pc.onicecandidate = (e) => {
-      if (e.candidate) send("ice", { from: viewerId, candidate: e.candidate });
+    p.pc.onicecandidate = (e) => { if (e.candidate) send("ice", { from: s.viewerId, to: payload.from, shareId, candidate: e.candidate }); };
+    p.pc.onconnectionstatechange = () => {
+      if (["failed", "closed"].includes(p.pc.connectionState)) removePeer(shareId, "การเชื่อมต่อเครื่องนี้ถูกตัด");
+      if (p.pc.connectionState === "disconnected") dot.classList.remove("on");
+      if (p.pc.connectionState === "connected") dot.classList.add("on");
     };
-
-    pc.onconnectionstatechange = () => {
-      if (["failed", "closed"].includes(pc.connectionState)) close("การเชื่อมต่อถูกตัด");
-      if (pc.connectionState === "disconnected") dot.classList.remove("on");
-      if (pc.connectionState === "connected") dot.classList.add("on");
+    tile.querySelector(".b-close").onclick = () => {
+      send("bye", { from: s.viewerId, to: payload.from, shareId });
+      removePeer(shareId);
     };
+    tile.querySelector(".b-full").onclick = () => video.requestFullscreen?.();
+    const controlButton = tile.querySelector(".b-control");
+    controlButton.onclick = () => {
+      p.control = !p.control;
+      tile.classList.toggle("controlling", p.control);
+      controlButton.textContent = p.control ? "ควบคุม: เปิด" : "เปิดควบคุม";
+      controlButton.classList.toggle("green", p.control);
+      if (p.control) video.focus();
+    };
+    tile.querySelector(".b-freeze").onclick = (e) => {
+      p.frozen = !p.frozen;
+      if (p.frozen) video.pause(); else video.play().catch(() => {});
+      e.currentTarget.textContent = p.frozen ? "เล่นภาพต่อ" : "พักภาพ";
+    };
+    tile.querySelector(".b-keyboard").onclick = () => {
+      if (!p.control) return show("เปิดควบคุมก่อนใช้แป้นพิมพ์");
+      const text = prompt("พิมพ์ข้อความเพื่อส่งไปยังเครื่องนี้:");
+      if (text && p.dc?.readyState === "open") p.dc.send(JSON.stringify({ type: "control", action: "text", text }));
+      video.focus();
+    };
+    tile.querySelector(".b-shutdown").onclick = () => {
+      if (p.control && confirm(`ยืนยันสั่งปิดเครื่อง ${nm.textContent}?`))
+        p.dc?.readyState === "open" && p.dc.send(JSON.stringify({ type: "control", action: "system", command: "shutdown" }));
+      else if (!p.control) show("เปิดควบคุมก่อนส่งคำสั่ง");
+    };
+    tile.querySelector(".b-restart").onclick = () => {
+      if (p.control && confirm(`ยืนยันสั่งเริ่มเครื่อง ${nm.textContent} ใหม่?`))
+        p.dc?.readyState === "open" && p.dc.send(JSON.stringify({ type: "control", action: "system", command: "restart" }));
+      else if (!p.control) show("เปิดควบคุมก่อนส่งคำสั่ง");
+    };
+    const pointerPayload = (event) => {
+      const r = video.getBoundingClientRect();
+      return { x: Math.max(0, Math.min(1, (event.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (event.clientY - r.top) / r.height)) };
+    };
+    video.addEventListener("pointerdown", (event) => {
+      if (!p.control || p.dc?.readyState !== "open") return;
+      event.preventDefault(); video.focus(); video.setPointerCapture?.(event.pointerId);
+      p.dc.send(JSON.stringify({ type: "control", action: "pointer", phase: "down", button: event.button === 2 ? "right" : "left", ...pointerPayload(event) }));
+    });
+    video.addEventListener("pointerup", (event) => {
+      if (!p.control || p.dc?.readyState !== "open") return;
+      event.preventDefault();
+      p.dc.send(JSON.stringify({ type: "control", action: "pointer", phase: "up", button: event.button === 2 ? "right" : "left", ...pointerPayload(event) }));
+    });
+    video.addEventListener("pointermove", (event) => {
+      if (!p.control || p.dc?.readyState !== "open" || performance.now() - p.lastMove < 40) return;
+      p.lastMove = performance.now();
+      p.dc.send(JSON.stringify({ type: "control", action: "pointer", phase: "move", ...pointerPayload(event) }));
+    });
+    video.addEventListener("wheel", (event) => {
+      if (!p.control || p.dc?.readyState !== "open") return;
+      event.preventDefault(); p.dc.send(JSON.stringify({ type: "control", action: "wheel", delta: Math.sign(event.deltaY) }));
+    }, { passive: false });
+    video.addEventListener("contextmenu", (event) => { if (p.control) event.preventDefault(); });
+    video.addEventListener("keydown", (event) => {
+      if (!p.control || p.dc?.readyState !== "open" || event.repeat) return;
+      event.preventDefault(); p.dc.send(JSON.stringify({ type: "control", action: "key", code: event.code, phase: "down" }));
+    });
+    video.addEventListener("keyup", (event) => {
+      if (!p.control || p.dc?.readyState !== "open") return;
+      event.preventDefault(); p.dc.send(JSON.stringify({ type: "control", action: "key", code: event.code, phase: "up" }));
+    });
+    tile.querySelector(".b-msg").onclick = () => {
+      const t = prompt(`พิมพ์ข้อความที่จะแสดงบนหน้าจอ ${nm.textContent}:`);
+      if (t && p.dc?.readyState === "open") p.dc.send(JSON.stringify({ type: "msg", text: t }));
+    };
+    try {
+      await p.pc.setRemoteDescription(payload.sdp);
+      for (const c of p.pending) { try { await p.pc.addIceCandidate(c); } catch {} }
+      const answer = await p.pc.createAnswer();
+      await p.pc.setLocalDescription(answer);
+      send("answer", { from: s.viewerId, to: payload.from, shareId, sdp: p.pc.localDescription });
+    } catch {
+      removePeer(shareId, "เริ่มการเชื่อมต่อเครื่องนี้ไม่สำเร็จ");
+    }
+  }
 
-    await pc.setRemoteDescription(payload.sdp);
-    for (const c of s.pending) { try { await pc.addIceCandidate(c); } catch {} }
-    s.pending = [];
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    send("answer", { from: viewerId, sdp: pc.localDescription });
+  s.channel = supabase.channel("room-" + code, { config: { broadcast: { self: false } } });
+  s.channel.on("broadcast", { event: "share-ready" }, ({ payload }) => {
+    if (payload.shareId) send("viewer-join", { viewerId: s.viewerId, name: myName, shareId: payload.shareId });
   });
-
+  s.channel.on("broadcast", { event: "offer" }, ({ payload }) => { handleOffer(payload); });
   s.channel.on("broadcast", { event: "ice" }, async ({ payload }) => {
-    if (payload.to !== viewerId || !payload.candidate) return;
-    if (s.pc && s.pc.remoteDescription) {
-      try { await s.pc.addIceCandidate(payload.candidate); } catch {}
-    } else {
-      s.pending.push(payload.candidate);
+    if (payload.to !== s.viewerId || !payload.candidate || !payload.shareId) return;
+    const p = s.peers.get(payload.shareId);
+    if (!p) {
+      const pending = s.pending.get(payload.shareId) || [];
+      pending.push(payload.candidate);
+      s.pending.set(payload.shareId, pending);
+      return;
     }
+    if (p.pc.remoteDescription) { try { await p.pc.addIceCandidate(payload.candidate); } catch {} }
+    else p.pending.push(payload.candidate);
   });
-
   s.channel.on("broadcast", { event: "denied" }, ({ payload }) => {
-    if (payload.to === viewerId) close("ผู้แชร์ปฏิเสธการเชื่อมต่อ");
+    if (payload.to === s.viewerId && payload.shareId) removePeer(payload.shareId, "ผู้แชร์ปฏิเสธการเชื่อมต่อ");
   });
-
   s.channel.on("broadcast", { event: "bye" }, ({ payload }) => {
-    if (payload.from === "host") close("ผู้แชร์หยุดแชร์แล้ว");
+    if (payload.shareId && (payload.from === "host" || payload.to === s.viewerId)) removePeer(payload.shareId, "เครื่องแชร์หยุดแชร์แล้ว");
   });
-
-  tile.querySelector(".b-close").onclick = () => close();
-  tile.querySelector(".b-full").onclick = () => video.requestFullscreen?.();
-  tile.querySelector(".b-msg").onclick = () => {
-    const t = prompt("พิมพ์ข้อความที่จะแสดงบนหน้าจอเครื่องนั้น:");
-    if (t && s.dc?.readyState === "open") {
-      s.dc.send(JSON.stringify({ type: "msg", text: t }));
-    }
-  };
-
   s.channel.subscribe((status) => {
-    if (status === "SUBSCRIBED") {
-      send("viewer-join", { viewerId, name: myName });
-      s.timer = setTimeout(
-        () => close("ไม่พบเครื่องปลายทาง หรือไม่มีการตอบรับ (ตรวจสอบรหัส)"),
-        40000
-      );
-    }
+    if (status === "SUBSCRIBED") s.timer = setTimeout(() => {
+      if (!s.peers.size) show(`ยังไม่มีเครื่อง Share เชื่อมต่อกับรหัส ${fmtCode(code)}`);
+    }, 40000);
   });
 }
 
-/* ---------- ปุ่ม / QR ---------- */
-$("go").onclick = () => {
-  connect($("codeIn").value);
-  $("codeIn").value = "";
-};
-$("codeIn").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("go").click();
-});
-
-let scanner = null;
-$("scan").onclick = async () => {
-  if (scanner) {
-    await scanner.stop().catch(() => {});
-    scanner = null;
-    $("reader").innerHTML = "";
-    return;
-  }
-  scanner = new Html5Qrcode("reader");
-  try {
-    await scanner.start(
-      { facingMode: "environment" },
-      { fps: 10, qrbox: 250 },
-      async (text) => {
-        let code = text;
-        try { code = new URL(text).searchParams.get("code") || text; } catch {}
-        await scanner.stop().catch(() => {});
-        scanner = null;
-        $("reader").innerHTML = "";
-        connect(code);
-      }
-    );
-  } catch {
-    show("เปิดกล้องไม่ได้ (ต้องใช้ HTTPS และอนุญาตกล้อง)");
-    scanner = null;
-  }
-};
-
 /* ---------- เริ่มต้น ---------- */
-const urlCode = new URLSearchParams(location.search).get("code");
-if (urlCode) connect(urlCode);
 loadLogs();
 
 window.addEventListener("beforeunload", () => {
   sessions.forEach((s) => {
-    try {
-      s.channel.send({ type: "broadcast", event: "bye", payload: { from: s.viewerId } });
-    } catch {}
+    s.peers.forEach((p) => {
+      try { s.channel.send({ type: "broadcast", event: "bye", payload: { from: s.viewerId, shareId: p.shareId } }); } catch {}
+    });
   });
 });
 </script>
