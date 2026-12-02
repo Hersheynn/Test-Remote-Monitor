@@ -22,12 +22,13 @@ The bundled Supabase URL and publishable key are the same public client settings
 - Share scans a Viewer QR or enters its code, then requests operating-system screen capture permission.
 - Share shows one clear consent dialog before each sharing session. During that active session, anyone with the invite code can view the screen, and Windows viewers can use mouse/keyboard plus shutdown/restart without another host-side prompt. Stopping the session revokes these app-level permissions.
 - Screen capture remains subject to the operating system's own consent dialog and source picker; the app cannot grant or suppress OS-level recording permissions on the user's behalf.
+- On Android, screen sharing starts an Android MediaProjection session and a visible foreground notification. Android can stop screen capture if the user ends the projection from system UI; keep the notification visible while sharing.
 - Viewer can freeze/resume an incoming frame, request mouse/keyboard control, send text, and request Windows shutdown/restart. Shutdown/restart has a second local confirmation and a 30 second delay.
 - Windows mouse/keyboard injection is implemented with `SendInput`. Android/iOS Share can stream the display, but this prototype does not inject remote input into the phone operating system.
 
 ## Store preparation still required
 
-- Android: install Android Studio/SDK, set the final application ID and signing key, test screen capture on physical devices and verify the Play target API at submission time. Screen sharing must remain visible and user initiated; privacy policy, Data Safety and store listing are not included yet.
+- Android: configure Android Studio/SDK, set the final application ID and signing key, test capture and background behavior on physical devices, and verify the Play target API at submission time. Screen sharing must remain visible and user initiated; privacy policy, Data Safety and store listing are not included yet. Android Share streams its screen, but remote mouse/keyboard injection and remote shutdown/restart are not implemented for Android.
 - iOS: generate the iOS project on macOS with Xcode. Whole-device sharing requires a ReplayKit Broadcast Upload Extension and App Group wiring; this repository does not yet contain that extension. Test the explicit recording indicator and consent flow on physical devices before App Store submission.
 - Configure a production TURN service, lock down Supabase Realtime policies, add connection expiry/rate limits, and test the app on physical Windows/Android/iOS devices before release.
 

@@ -10,6 +10,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'app_config.dart';
 import 'remote_session.dart';
 
+const _androidScreenCaptureChannel = MethodChannel(
+  'remote_monitor/screen_capture',
+);
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(
@@ -784,6 +788,28 @@ class _SharePageState extends State<SharePage> {
       if (mounted) setState(() => _busy = false);
       return;
     }
+    if (WebRTC.platformIsAndroid) {
+      try {
+        // Keep Android's standard picker choice: the user may share the whole
+        // display or one app. The native foreground service starts only after
+        // the user grants MediaProjection permission.
+        final captureAllowed = await Helper.requestCapturePermission(
+          fullScreenOnly: false,
+        );
+        if (!captureAllowed) {
+          throw StateError('ไม่ได้รับอนุญาตให้แชร์หน้าจอจาก Android');
+        }
+        await _startAndroidScreenCaptureService();
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _error = 'เตรียมแชร์หน้าจอบน Android ไม่สำเร็จ: $error';
+          });
+        }
+        return;
+      }
+    }
     DesktopCapturerSource? desktopSource;
     if (WebRTC.platformIsDesktop) {
       desktopSource = await _chooseDesktopSource();
@@ -795,6 +821,7 @@ class _SharePageState extends State<SharePage> {
     final session = ShareHostSession(
       code: code,
       hostName: _name.text.trim().isEmpty ? 'เครื่อง Share' : _name.text.trim(),
+      onStopped: _disableAndroidBackground,
       // This consent is scoped to this explicitly started share session and
       // this invite code. Stopping the session revokes it.
       allowViewer: (_) async => true,
@@ -806,9 +833,39 @@ class _SharePageState extends State<SharePage> {
     } catch (e) {
       setState(() => _error = 'เริ่มแชร์ไม่ได้: $e');
       await session.stop();
+      await _disableAndroidBackground();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _disableAndroidBackground() async {
+    if (WebRTC.platformIsAndroid) {
+      try {
+        await _androidScreenCaptureChannel.invokeMethod<bool>('stop');
+      } on PlatformException catch (error) {
+        debugPrint('Unable to stop Android screen-capture service: $error');
+      } on MissingPluginException catch (error) {
+        debugPrint(
+          'Android screen-capture service channel is unavailable: $error',
+        );
+      }
+    }
+  }
+
+  Future<void> _startAndroidScreenCaptureService() async {
+    final started = await _androidScreenCaptureChannel.invokeMethod<bool>(
+      'start',
+    );
+    if (started != true) {
+      throw StateError('เปิดบริการแชร์หน้าจอเบื้องหลังไม่ได้');
+    }
+  }
+
+  Future<void> _stopSharing() async {
+    final session = _session;
+    setState(() => _session = null);
+    await session?.stop();
   }
 
   Future<bool?> _confirmShareAccess() => showDialog<bool>(
@@ -960,11 +1017,7 @@ class _SharePageState extends State<SharePage> {
                     Text('รหัส Viewer: ${_session!.code}'),
                     const SizedBox(height: 20),
                     FilledButton.tonalIcon(
-                      onPressed: () async {
-                        final s = _session;
-                        setState(() => _session = null);
-                        await s?.stop();
-                      },
+                      onPressed: _stopSharing,
                       icon: const Icon(Icons.stop),
                       label: const Text('หยุดแชร์'),
                     ),
@@ -980,6 +1033,7 @@ class _SharePageState extends State<SharePage> {
     _code.dispose();
     _name.dispose();
     unawaited(_session?.stop());
+    unawaited(_disableAndroidBackground());
     super.dispose();
   }
 }

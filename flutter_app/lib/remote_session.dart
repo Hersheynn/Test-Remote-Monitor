@@ -350,12 +350,14 @@ class ShareHostSession {
     required this.hostName,
     required this.allowViewer,
     required this.askSystemAction,
+    this.onStopped,
   });
 
   final String code;
   final String hostName;
   final Future<bool> Function(String viewerName) allowViewer;
   final Future<bool> Function(String command) askSystemAction;
+  final Future<void> Function()? onStopped;
   final String shareId = _uuid.v4();
   final Map<String, _HostPeer> peers = {};
   final Set<String> _pendingViewers = {};
@@ -645,6 +647,7 @@ class ShareHostSession {
     }
     localStream?.dispose();
     if (channel != null) await channel.unsubscribe();
+    await onStopped?.call();
   }
 }
 
